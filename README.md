@@ -6,7 +6,7 @@ Measure the health of the space between your microservices, modules, or any conn
 
 ```toml
 [dependencies]
-cathedral-probe = "0.1"
+cathedral-probe = "0.3"
 ```
 
 ## 30-Second Example
@@ -15,9 +15,9 @@ cathedral-probe = "0.1"
 use cathedral_probe::CathedralProbe;
 
 let mut probe = CathedralProbe::new(vec!["web", "api", "db", "cache"]);
-probe.connect("web", "api", 1.0);
-probe.connect("api", "db", 1.0);
-probe.connect("api", "cache", 0.5);
+probe.connect("web", "api", 1.0).unwrap();
+probe.connect("api", "db", 1.0).unwrap();
+probe.connect("api", "cache", 0.5).unwrap();
 
 println!("Fiedler value: {:.3}", probe.fiedler_value());
 println!("Is healthy: {}", probe.is_healthy(0.1));
@@ -37,6 +37,13 @@ This crate treats your component graph as a mathematical object (a weighted undi
 | **Bottleneck edges** | Edges whose removal most reduces connectivity. |
 | **Spectrum** | All eigenvalues — the full "fingerprint" of your topology. |
 
+## Bad input and large graphs
+
+- `connect` returns an error for an unknown name or a weight that is negative or not finite.
+- `h(G)` here is edge expansion: cut weight over the number of nodes on the smaller side.
+- `SparseCathedralProbe` uses Lanczos with a Krylov space of at most 1000. On a large, poorly connected graph it can fail to settle. Then `converged` is false and `fiedler_value` is NaN.
+- `DirectedCathedralProbe` is not covered by the brute-force tests. It mixes a damped stationary distribution with undamped transitions, so treat its values as a heuristic.
+
 ## Real-World Use Cases
 
 - **Microservice monitoring** — Is the space between your services healthy or fragmenting?
@@ -52,13 +59,13 @@ This crate treats your component graph as a mathematical object (a weighted undi
 let mut probe = CathedralProbe::new(vec!["auth", "api", "db", "queue"]);
 
 // Add weighted edges (weight = connection strength)
-probe.connect("auth", "api", 1.0);
-probe.connect("api", "db", 1.0);
+probe.connect("auth", "api", 1.0).unwrap();
+probe.connect("api", "db", 1.0).unwrap();
 
 // Spectral analysis
 let eigenvalues = probe.spectrum();           // All Laplacian eigenvalues
 let fiedler = probe.fiedler_value();           // Connectivity measure
-let cheeger_ub = probe.cheeger_upper_bound();  // h(G) ≤ √(2·λ₂)
+let cheeger_ub = probe.cheeger_upper_bound();  // h(G) ≤ √(2·d_max·λ₂)
 let cheeger_lb = probe.cheeger_lower_bound();  // λ₂/2 ≤ h(G)
 let fragile = probe.fragility_index();         // 1/fiedler (infinity if disconnected)
 
@@ -94,6 +101,13 @@ The spectral methods used here are well-established in the literature:
 - **Chung, F.** (1997). *Spectral Graph Theory.* CBMS Regional Conference Series in Mathematics, No. 92, AMS. — Comprehensive reference for normalized and combinatorial Laplacians.
 - **Mohar, B.** (1989). *Isoperimetric numbers of graphs.* Journal of Combinatorial Theory, Series B, 47(3), 274-291. — Cheeger constants for graphs.
 - **Alon, N. & Milman, V.** (1985). *λ₁, isoperimetric inequalities for graphs, and superconcentrators.* Journal of Combinatorial Theory, Series B, 38(1), 73-88. — The Alon-Milman bound relating spectral gap to expansion.
+
+## Version history
+
+| Version | Released | Changes |
+|---|---|---|
+| 0.3.0 | see crates.io | Correct sparse Fiedler value, Cheeger upper bound, resistance and clustering. `connect` returns a `Result`. |
+| 0.2.0 | see crates.io | Previous release. |
 
 ## License
 

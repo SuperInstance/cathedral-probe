@@ -85,9 +85,12 @@ impl std::fmt::Display for CathedralError {
             }
             Self::EmptyGraph => write!(f, "graph is empty"),
             Self::LanczosNoConverge { iterations } => {
-                write!(f, "Lanczos failed to converge after {iterations} iterations")
+                write!(
+                    f,
+                    "Lanczos failed to converge after {iterations} iterations"
+                )
             }
-            Self::InvalidMatrix(msg) => write!(f, "invalid matrix: {msg}")
+            Self::InvalidMatrix(msg) => write!(f, "invalid matrix: {msg}"),
         }
     }
 }
@@ -136,10 +139,17 @@ impl CathedralProbe {
     }
 
     /// Add a weighted edge between two components.
-    pub fn connect(&mut self, a: &str, b: &str, weight: f64) {
-        if let (Some(&i), Some(&j)) = (self.node_index.get(a), self.node_index.get(b)) {
-            self.edges.push((i, j, weight));
-        }
+    pub fn connect(&mut self, a: &str, b: &str, weight: f64) -> Result<(), CathedralError> {
+        let find = |name: &str| {
+            self.node_index
+                .get(name)
+                .copied()
+                .ok_or_else(|| CathedralError::NodeNotFound(name.to_string()))
+        };
+        let (i, j) = (find(a)?, find(b)?);
+        check_weight(weight)?;
+        self.edges.push((i, j, weight));
+        Ok(())
     }
 
     /// Number of components.
@@ -207,13 +217,13 @@ impl CathedralProbe {
         // Step 2: Implicit QR with Wilkinson shifts on the tridiagonal form
         let (eigs, iters, converged) = implicit_qr_tridiag(&mut diag, &mut subdiag, 1e-14, n * 30);
 
-        // Clean near-zero eigenvalues (Laplacian should have ≥0 eigenvalues)
+        // A Laplacian has exactly one zero eigenvalue per component.
         let mut eigs = eigs;
-        for e in &mut eigs {
-            if (*e).abs() < 1e-10 { *e = 0.0; }
-            if *e < 0.0 && (*e).abs() < 1e-10 { *e = 0.0; }
+        eigs.sort_by(f64::total_cmp);
+        let components = self.component_labels().1;
+        for (k, e) in eigs.iter_mut().enumerate() {
+            *e = if k < components { 0.0 } else { e.max(0.0) };
         }
-        eigs.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
         SpectrumResult {
             eigenvalues: eigs,
@@ -231,8 +241,12 @@ impl CathedralProbe {
     /// Fiedler value: second-smallest eigenvalue.
     /// Higher = better connected. Zero = disconnected.
     pub fn fiedler_value(&self) -> f64 {
-        let spec = self.spectrum();
-        if spec.len() >= 2 { spec[1] } else { 0.0 }
+        let spec = self.spectrum_result();
+        match spec.fiedler_value() {
+            Some(value) if spec.converged => value,
+            Some(_) => f64::NAN,
+            None => 0.0,
+        }
     }
 
     /// Algebraic connectivity alias for Fiedler value.
@@ -252,8 +266,15 @@ impl CathedralProbe {
     ///   *J. Combin. Theory Ser. B*, 47(3), 274-291.
     pub fn cheeger_upper_bound(&self) -> f64 {
         let fiedler = self.fiedler_value();
-        if self.nodes.len() <= 1 { return 0.0; }
-        (2.0 * fiedler).sqrt()
+        if self.nodes.len() <= 1 {
+            return 0.0;
+        }
+        // For the unnormalised Laplacian: h(G) <= sqrt(2 * max degree * lambda_2).
+        let degrees = self.build_laplacian();
+        let max_degree = (0..self.nodes.len())
+            .map(|i| degrees[i][i])
+            .fold(0.0, f64::max);
+        (2.0 * max_degree * fiedler).sqrt()
     }
 
     /// Lower bound on the Cheeger constant: λ₂/2.
@@ -276,7 +297,11 @@ impl CathedralProbe {
     /// Returns f64::INFINITY if disconnected (Fiedler = 0).
     pub fn fragility_index(&self) -> f64 {
         let f = self.fiedler_value();
-        if f < 1e-12 { f64::INFINITY } else { 1.0 / f }
+        if f <= 0.0 {
+            f64::INFINITY
+        } else {
+            1.0 / f
+        }
     }
 
     /// Component importance: how much does removing each component
@@ -286,18 +311,19 @@ impl CathedralProbe {
         let mut importance = HashMap::new();
         for (name, &idx) in &self.node_index {
             let mut sub = CathedralProbe::new(
-                self.nodes.iter()
+                self.nodes
+                    .iter()
                     .enumerate()
                     .filter(|(i, _)| *i != idx)
                     .map(|(_, n)| n.as_str())
-                    .collect()
+                    .collect(),
             );
             for &(i, j, w) in &self.edges {
                 if i != idx && j != idx {
                     let a_name = &self.nodes[i];
                     let b_name = &self.nodes[j];
                     if sub.node_index.contains_key(a_name) && sub.node_index.contains_key(b_name) {
-                        sub.connect(a_name, b_name, w);
+                        let _ = sub.connect(a_name, b_name, w);
                     }
                 }
             }
@@ -331,7 +357,18 @@ impl CathedralProbe {
 
     /// Number of connected components (count of zero eigenvalues).
     pub fn connected_components(&self) -> usize {
-        self.spectrum().iter().filter(|&&e| e.abs() < 1e-8).count().max(1)
+        self.component_labels().1.max(1)
+    }
+
+    /// The component of each node, over edges of positive weight, and their number.
+    fn component_labels(&self) -> (Vec<usize>, usize) {
+        component_labels(
+            self.nodes.len(),
+            self.edges
+                .iter()
+                .filter(|e| e.2 > 0.0)
+                .map(|&(i, j, _)| (i, j)),
+        )
     }
 
     /// Is the graph fully connected?
@@ -346,7 +383,9 @@ impl CathedralProbe {
 
     /// Average degree (weighted).
     pub fn average_degree(&self) -> f64 {
-        if self.nodes.is_empty() { return 0.0; }
+        if self.nodes.is_empty() {
+            return 0.0;
+        }
         self.total_weight() * 2.0 / self.nodes.len() as f64
     }
 
@@ -366,9 +405,15 @@ impl CathedralProbe {
             if row.len() != n {
                 return Err(CathedralError::InvalidMatrix(format!(
                     "row {} has {} columns, expected {}",
-                    i, row.len(), n
+                    i,
+                    row.len(),
+                    n
                 )));
             }
+        }
+
+        for &w in weights.iter().flatten() {
+            check_weight(w)?;
         }
 
         let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
@@ -381,10 +426,10 @@ impl CathedralProbe {
                     // Non-symmetric: use the average
                     let avg = (weights[i][j] + weights[j][i]) / 2.0;
                     if avg.abs() > 1e-12 {
-                        graph.connect(&names[i], &names[j], avg);
+                        graph.connect(&names[i], &names[j], avg)?;
                     }
                 } else if w.abs() > 1e-12 {
-                    graph.connect(&names[i], &names[j], w);
+                    graph.connect(&names[i], &names[j], w)?;
                 }
             }
         }
@@ -401,10 +446,26 @@ impl CathedralProbe {
         let mut graph = Self::new(names.iter().map(|s| s.as_str()).collect());
         for &(i, j, w) in edges {
             if i < n && j < n && i != j {
-                graph.connect(&names[i], &names[j], w);
+                // An invalid weight is skipped here; try_from_edge_list reports it.
+                let _ = graph.connect(&names[i], &names[j], w);
             }
         }
         graph
+    }
+
+    /// Like [`from_edge_list`](Self::from_edge_list), but an index out of range
+    /// or a weight that is negative or not finite is an error.
+    pub fn try_from_edge_list(
+        n: usize,
+        edges: &[(usize, usize, f64)],
+    ) -> Result<Self, CathedralError> {
+        for &(i, j, w) in edges {
+            if let Some(bad) = [i, j].into_iter().find(|&v| v >= n) {
+                return Err(CathedralError::NodeNotFound(bad.to_string()));
+            }
+            check_weight(w)?;
+        }
+        Ok(Self::from_edge_list(n, edges))
     }
 
     /// Build a graph from a flat row-major weight array.
@@ -415,7 +476,10 @@ impl CathedralProbe {
         if weights.len() != n * n {
             return Err(CathedralError::InvalidMatrix(format!(
                 "expected {} elements ({}x{}), got {}",
-                n * n, n, n, weights.len()
+                n * n,
+                n,
+                n,
+                weights.len()
             )));
         }
         let matrix: Vec<Vec<f64>> = (0..n)
@@ -481,12 +545,11 @@ impl CathedralProbe {
                         nodes.iter().copied().collect();
                     let sub_names: Vec<String> =
                         nodes.iter().map(|&i| self.nodes[i].clone()).collect();
-                    let mut sub = CathedralProbe::new(
-                        sub_names.iter().map(|s| s.as_str()).collect(),
-                    );
+                    let mut sub =
+                        CathedralProbe::new(sub_names.iter().map(|s| s.as_str()).collect());
                     for &(i, j, w) in &self.edges {
                         if node_set.contains(&i) && node_set.contains(&j) {
-                            sub.connect(&self.nodes[i], &self.nodes[j], w);
+                            let _ = sub.connect(&self.nodes[i], &self.nodes[j], w);
                         }
                     }
                     let f = sub.fiedler_value();
@@ -520,8 +583,12 @@ impl CathedralProbe {
     /// eigenvector corresponding to `eigenvalues[k]`, sorted ascending.
     fn full_eigen(&self) -> (Vec<f64>, Vec<Vec<f64>>) {
         let n = self.nodes.len();
-        if n == 0 { return (vec![], vec![]); }
-        if n == 1 { return (vec![0.0], vec![vec![1.0]]); }
+        if n == 0 {
+            return (vec![], vec![]);
+        }
+        if n == 1 {
+            return (vec![0.0], vec![vec![1.0]]);
+        }
 
         let lap = self.build_laplacian();
         let (diag, subdiag, q) = householder_tridiag_with_q(&lap);
@@ -540,14 +607,16 @@ impl CathedralProbe {
         }
 
         // Clean near-zero eigenvalues
-        for e in &mut eigs {
-            if e.abs() < 1e-10 { *e = 0.0; }
-        }
-
-        // Sort by eigenvalue ascending
         let mut indices: Vec<usize> = (0..n).collect();
-        indices.sort_by(|&a, &b| eigs[a].partial_cmp(&eigs[b]).unwrap());
-
+        indices.sort_by(|&a, &b| eigs[a].total_cmp(&eigs[b]));
+        let components = self.component_labels().1;
+        for (k, &i) in indices.iter().enumerate() {
+            eigs[i] = if k < components {
+                0.0
+            } else {
+                eigs[i].max(0.0)
+            };
+        }
         let sorted_eigs: Vec<f64> = indices.iter().map(|&i| eigs[i]).collect();
         let sorted_vecs: Vec<Vec<f64>> = indices.iter().map(|&i| vecs[i].clone()).collect();
 
@@ -567,14 +636,19 @@ impl CathedralProbe {
     ///   *Journal of Mathematical Chemistry*, 17, 165-180.
     pub fn effective_resistance(&self, i: usize, j: usize) -> f64 {
         let n = self.nodes.len();
-        assert!(i < n && j < n, "node indices out of bounds");
-        if i == j { return 0.0; }
-
+        if i >= n || j >= n {
+            return f64::NAN;
+        }
+        if i == j {
+            return 0.0;
+        }
+        let (labels, components) = self.component_labels();
+        if labels[i] != labels[j] {
+            return f64::INFINITY;
+        }
         let (eigs, vecs) = self.full_eigen();
         let mut r_eff = 0.0;
-        // Skip k=0 (λ₀ = 0); sum k=1..n-1
-        for k in 1..n {
-            if eigs[k].abs() < 1e-14 { continue; }
+        for k in components..n {
             let diff = vecs[k][i] - vecs[k][j];
             r_eff += diff * diff / eigs[k];
         }
@@ -589,14 +663,16 @@ impl CathedralProbe {
     /// - Klein & Randić (1993), "Resistance Distance"
     pub fn kirchhoff_index(&self) -> f64 {
         let n = self.nodes.len();
-        if n < 2 { return 0.0; }
+        if n < 2 {
+            return 0.0;
+        }
 
         let (eigs, _vecs) = self.full_eigen();
         // trace(L⁺) = Σ_{k=1}^{n-1} 1/λ_k
-        let trace_lplus: f64 = eigs[1..].iter()
-            .filter(|&&e| e.abs() > 1e-14)
-            .map(|&e| 1.0 / e)
-            .sum();
+        if self.component_labels().1 > 1 {
+            return f64::INFINITY;
+        }
+        let trace_lplus: f64 = eigs[1..].iter().map(|&e| 1.0 / e).sum();
         n as f64 * trace_lplus
     }
 
@@ -611,17 +687,21 @@ impl CathedralProbe {
     ///   *NeurIPS*.
     pub fn spectral_embedding(&self, dimensions: usize) -> Vec<Vec<f64>> {
         let n = self.nodes.len();
-        if n == 0 { return vec![]; }
+        if n == 0 {
+            return vec![];
+        }
 
         let (eigs, vecs) = self.full_eigen();
         // Collect the k smallest non-zero eigenvectors
-        let mut embed_vecs: Vec<&Vec<f64>> = Vec::new();
-        for k in 1..n {
-            if eigs[k].abs() > 1e-14 {
-                embed_vecs.push(&vecs[k]);
-                if embed_vecs.len() >= dimensions { break; }
-            }
-        }
+        // Skip the zero eigenvalues, one per component.
+        let embed_vecs: Vec<&Vec<f64>> = vecs
+            .iter()
+            .enumerate()
+            .skip(self.component_labels().1)
+            .filter(|(k, _)| eigs[*k] > 0.0)
+            .map(|(_, v)| v)
+            .take(dimensions)
+            .collect();
         let d = embed_vecs.len();
 
         // Build embedding matrix: node i -> vec of length d
@@ -645,22 +725,41 @@ impl CathedralProbe {
     /// - Ng, Jordan & Weiss (2001). "On Spectral Clustering."
     pub fn spectral_cluster(&self, k: usize) -> Vec<usize> {
         let n = self.nodes.len();
-        if n == 0 { return vec![]; }
-        if k <= 1 { return vec![0; n]; }
+        if n == 0 {
+            return vec![];
+        }
+        if k <= 1 {
+            return vec![0; n];
+        }
         if k >= n {
             return (0..n).collect();
         }
 
         // Step 1: Spectral embedding into k dimensions
-        let mut embedding = self.spectral_embedding(k);
-        let d = embedding[0].len();
-        if d == 0 { return vec![0; n]; }
+        // The k smallest eigenvectors. The zero ones are written as one
+        // indicator column per component.
+        let (labels, components) = self.component_labels();
+        if components >= k {
+            return labels.iter().map(|&c| c.min(k - 1)).collect();
+        }
+        let mut embedding = self.spectral_embedding(k - components);
+        for (row, &label) in embedding.iter_mut().zip(&labels) {
+            let size = labels.iter().filter(|&&c| c == label).count();
+            row.extend((0..components).map(|c| {
+                if c == label {
+                    1.0 / (size as f64).sqrt()
+                } else {
+                    0.0
+                }
+            }));
+        }
 
-        // Step 2: Row-normalize (Ng-Jordan-Weiss)
         for row in &mut embedding {
             let norm: f64 = row.iter().map(|v| v * v).sum::<f64>().sqrt();
             if norm > 1e-14 {
-                for v in row.iter_mut() { *v /= norm; }
+                for v in row.iter_mut() {
+                    *v /= norm;
+                }
             }
         }
 
@@ -679,7 +778,9 @@ impl CathedralProbe {
     ///   Natural Cluster Sizes and the Absence of Large Well-Defined Clusters."
     pub fn community_profile(&self) -> Vec<(usize, f64)> {
         let n = self.nodes.len();
-        if n < 2 { return vec![]; }
+        if n < 2 {
+            return vec![];
+        }
 
         let edges = &self.edges;
 
@@ -693,7 +794,9 @@ impl CathedralProbe {
 
         // Sort nodes by Fiedler vector value (sweep-cut heuristic)
         let (_, vecs) = self.full_eigen();
-        if vecs.len() < 2 { return vec![]; }
+        if vecs.len() < 2 {
+            return vec![];
+        }
         let fiedler_vec = &vecs[1];
 
         let mut order: Vec<usize> = (0..n).collect();
@@ -711,7 +814,9 @@ impl CathedralProbe {
             // Compute cut edges crossing the partition
             let in_s = {
                 let mut mask = vec![false; n];
-                for &node in &order[..s] { mask[node] = true; }
+                for &node in &order[..s] {
+                    mask[node] = true;
+                }
                 mask
             };
             let mut cut = 0.0f64;
@@ -745,16 +850,23 @@ impl CathedralProbe {
     /// - Fiedler, M. (1973). "Algebraic connectivity of graphs."
     pub fn fiedler_sensitivity(&self) -> Vec<(usize, usize, f64)> {
         let n = self.nodes.len();
-        if n < 2 { return vec![]; }
+        if n < 2 {
+            return vec![];
+        }
 
         let (_, vecs) = self.full_eigen();
-        if vecs.len() < 2 { return vec![]; }
+        if vecs.len() < 2 {
+            return vec![];
+        }
         let fiedler_vec = &vecs[1];
 
-        self.edges.iter().map(|&(i, j, _)| {
-            let diff = fiedler_vec[i] - fiedler_vec[j];
-            (i, j, diff * diff)
-        }).collect()
+        self.edges
+            .iter()
+            .map(|&(i, j, _)| {
+                let diff = fiedler_vec[i] - fiedler_vec[j];
+                (i, j, diff * diff)
+            })
+            .collect()
     }
 
     /// Condition number of the graph Laplacian.
@@ -765,12 +877,12 @@ impl CathedralProbe {
     /// A large condition number indicates ill-conditioning.
     pub fn condition_number(&self) -> f64 {
         let spec = self.spectrum();
-        if spec.is_empty() { return 0.0; }
+        if spec.is_empty() {
+            return 0.0;
+        }
 
         let lambda_max = spec.last().copied().unwrap_or(0.0);
-        let lambda_min_nonzero = spec.iter()
-            .find(|&&e| e.abs() > 1e-10)
-            .copied();
+        let lambda_min_nonzero = spec.iter().find(|&&e| e.abs() > 1e-10).copied();
 
         match lambda_min_nonzero {
             Some(lnz) if lnz.abs() > 1e-14 => lambda_max / lnz,
@@ -791,14 +903,31 @@ impl CathedralProbe {
 /// Returns cluster assignments for each point (0..k-1).
 fn kmeans(data: &[Vec<f64>], k: usize, max_iter: usize) -> Vec<usize> {
     let n = data.len();
-    let d = if n > 0 { data[0].len() } else { return vec![]; };
-    if k == 0 || n == 0 || d == 0 { return vec![0; n]; }
+    let d = if n > 0 {
+        data[0].len()
+    } else {
+        return vec![];
+    };
+    if k == 0 || n == 0 || d == 0 {
+        return vec![0; n];
+    }
 
     // Initialize centroids: spread them across the data
-    let mut centroids: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for c in 0..k {
-        let idx = c * n / k;
-        centroids.push(data[idx].clone());
+    // Start from points far apart, so two centres do not share a cluster.
+    let distance =
+        |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>();
+    let mut centroids: Vec<Vec<f64>> = vec![data[0].clone()];
+    while centroids.len() < k {
+        let nearest = |p: &[f64]| {
+            centroids
+                .iter()
+                .map(|c| distance(p, c))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let far = (0..n)
+            .max_by(|&a, &b| nearest(&data[a]).total_cmp(&nearest(&data[b])))
+            .unwrap_or(0);
+        centroids.push(data[far].clone());
     }
 
     let mut assignments = vec![0usize; n];
@@ -811,7 +940,8 @@ fn kmeans(data: &[Vec<f64>], k: usize, max_iter: usize) -> Vec<usize> {
             let mut best = 0;
             let mut best_dist = f64::INFINITY;
             for (c, centroid) in centroids.iter().enumerate() {
-                let dist: f64 = data[i].iter()
+                let dist: f64 = data[i]
+                    .iter()
                     .zip(centroid)
                     .map(|(&a, &b)| (a - b) * (a - b))
                     .sum();
@@ -826,7 +956,9 @@ fn kmeans(data: &[Vec<f64>], k: usize, max_iter: usize) -> Vec<usize> {
             }
         }
 
-        if !changed { break; }
+        if !changed {
+            break;
+        }
 
         // Update step
         let mut sums = vec![vec![0.0; d]; k];
@@ -881,7 +1013,7 @@ impl SparseCathedralProbe {
         let mut diag = vec![0.0f64; num_nodes];
 
         for &(i, j, w) in edges {
-            if i < num_nodes && j < num_nodes && i != j {
+            if i < num_nodes && j < num_nodes && i != j && check_weight(w).is_ok() {
                 adj[i].push((j, w));
                 adj[j].push((i, w));
                 diag[i] += w;
@@ -914,18 +1046,32 @@ impl SparseCathedralProbe {
 
         let node_names = (0..num_nodes).map(|i| format!("n{i}")).collect();
 
-        Self { n: num_nodes, row_ptr, col_ind, values, diag, node_names }
+        Self {
+            n: num_nodes,
+            row_ptr,
+            col_ind,
+            values,
+            diag,
+            node_names,
+        }
     }
 
     /// Assign names to nodes.
     pub fn with_names(mut self, names: Vec<String>) -> Self {
-        assert_eq!(names.len(), self.n, "names must have exactly {} elements", self.n);
+        assert_eq!(
+            names.len(),
+            self.n,
+            "names must have exactly {} elements",
+            self.n
+        );
         self.node_names = names;
         self
     }
 
     /// Number of nodes.
-    pub fn node_count(&self) -> usize { self.n }
+    pub fn node_count(&self) -> usize {
+        self.n
+    }
 
     /// Compute top-k smallest eigenvalues using Lanczos iteration.
     ///
@@ -941,7 +1087,8 @@ impl SparseCathedralProbe {
             });
         }
         let k = k.min(self.n);
-        let (eigs, iters, converged) = lanczos_eigenvalues(self, k, self.n * 20, 1e-12);
+        let (eigs, iters, converged) = lanczos_eigenvalues(self, k);
+
         Ok(SpectrumResult {
             eigenvalues: eigs,
             iterations: iters,
@@ -952,8 +1099,13 @@ impl SparseCathedralProbe {
 
     /// Convenience: compute Fiedler value (second-smallest eigenvalue).
     pub fn fiedler_value(&self) -> f64 {
-        if self.n < 2 { return 0.0; }
-        self.spectrum_top_k(2).map(|r| r.eigenvalues[1]).unwrap_or(0.0)
+        if self.n < 2 {
+            return 0.0;
+        }
+        match self.spectrum_top_k(2) {
+            Ok(r) if r.converged => r.eigenvalues[1],
+            _ => f64::NAN,
+        }
     }
 
     /// Matrix-vector product: y = Lx where L is the graph Laplacian.
@@ -1020,20 +1172,26 @@ impl DirectedCathedralProbe {
     }
 
     /// Add a directed edge from `a` to `b` with the given weight.
-    pub fn add_edge(&mut self, a: &str, b: &str, weight: f64) {
-        if let (Some(i), Some(j)) = (
-            self.node_names.iter().position(|n| n == a),
-            self.node_names.iter().position(|n| n == b),
-        ) {
-            self.out_edges[i].push((j, weight));
-        }
+    pub fn add_edge(&mut self, a: &str, b: &str, weight: f64) -> Result<(), CathedralError> {
+        let find = |name: &str| {
+            self.node_names
+                .iter()
+                .position(|n| n == name)
+                .ok_or_else(|| CathedralError::NodeNotFound(name.to_string()))
+        };
+        let (i, j) = (find(a)?, find(b)?);
+        check_weight(weight)?;
+        self.out_edges[i].push((j, weight));
+        Ok(())
     }
 
     /// Compute the stationary distribution φ via power iteration.
     #[allow(clippy::needless_range_loop)]
     fn compute_stationary(&mut self) {
         let n = self.n;
-        if n == 0 { return; }
+        if n == 0 {
+            return;
+        }
 
         let mut p = vec![vec![0.0f64; n]; n];
         for i in 0..n {
@@ -1043,7 +1201,9 @@ impl DirectedCathedralProbe {
                     p[i][j] = w / total;
                 }
             } else {
-                for val in p[i].iter_mut().take(n) { *val = 1.0 / n as f64; }
+                for val in p[i].iter_mut().take(n) {
+                    *val = 1.0 / n as f64;
+                }
             }
         }
 
@@ -1060,7 +1220,9 @@ impl DirectedCathedralProbe {
             }
             let sum: f64 = new_phi.iter().sum();
             if sum > 0.0 {
-                for v in &mut new_phi { *v /= sum; }
+                for v in &mut new_phi {
+                    *v /= sum;
+                }
             }
             phi = new_phi;
         }
@@ -1090,7 +1252,7 @@ impl DirectedCathedralProbe {
                 let phi_i = phi[i].max(1e-15);
                 let phi_j = phi[j].max(1e-15);
                 let sym = (phi_i.sqrt() / phi_j.sqrt()) * p[i][j]
-                        + (phi_j.sqrt() / phi_i.sqrt()) * p[j][i];
+                    + (phi_j.sqrt() / phi_i.sqrt()) * p[j][i];
                 lap[i][j] = -sym / 2.0;
             }
             lap[i][i] += 1.0;
@@ -1122,11 +1284,14 @@ impl DirectedCathedralProbe {
         let mut subdiag = vec![0.0f64; self.n - 1];
         householder_tridiag(&lap, &mut diag, &mut subdiag);
 
-        let (eigs, iters, converged) = implicit_qr_tridiag(&mut diag, &mut subdiag, 1e-12, self.n * 30);
+        let (eigs, iters, converged) =
+            implicit_qr_tridiag(&mut diag, &mut subdiag, 1e-12, self.n * 30);
 
         let mut eigs = eigs;
         for e in &mut eigs {
-            if (*e).abs() < 1e-10 { *e = 0.0; }
+            if (*e).abs() < 1e-10 {
+                *e = 0.0;
+            }
         }
         eigs.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
@@ -1141,11 +1306,17 @@ impl DirectedCathedralProbe {
     /// Directed Fiedler value.
     pub fn fiedler_value(&mut self) -> f64 {
         let spec = self.spectrum_result();
-        if spec.eigenvalues.len() >= 2 { spec.eigenvalues[1] } else { 0.0 }
+        if spec.eigenvalues.len() >= 2 {
+            spec.eigenvalues[1]
+        } else {
+            0.0
+        }
     }
 
     /// Number of nodes.
-    pub fn node_count(&self) -> usize { self.n }
+    pub fn node_count(&self) -> usize {
+        self.n
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1177,7 +1348,9 @@ fn householder_tridiag_impl(a: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>
 
     // Initialize Q = I
     let mut q = vec![vec![0.0; n]; n];
-    for i in 0..n { q[i][i] = 1.0; }
+    for i in 0..n {
+        q[i][i] = 1.0;
+    }
 
     for k in 0..n.saturating_sub(2) {
         let m = n - k - 1;
@@ -1191,8 +1364,12 @@ fn householder_tridiag_impl(a: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>
         x[0] += alpha;
 
         let v_norm: f64 = x.iter().map(|&v| v * v).sum::<f64>().sqrt();
-        if v_norm < 1e-15 { continue; }
-        for v in &mut x { *v /= v_norm; }
+        if v_norm < 1e-15 {
+            continue;
+        }
+        for v in &mut x {
+            *v /= v_norm;
+        }
 
         // Apply from left
         for j in 0..n {
@@ -1220,8 +1397,12 @@ fn householder_tridiag_impl(a: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>
 
     let mut diag = vec![0.0; n];
     let mut subdiag = vec![0.0; n.saturating_sub(1)];
-    for i in 0..n { diag[i] = t[i][i]; }
-    for i in 0..n.saturating_sub(1) { subdiag[i] = t[i + 1][i]; }
+    for i in 0..n {
+        diag[i] = t[i][i];
+    }
+    for i in 0..n.saturating_sub(1) {
+        subdiag[i] = t[i + 1][i];
+    }
 
     (diag, subdiag, q)
 }
@@ -1264,8 +1445,12 @@ fn implicit_qr_tridiag_impl(
     compute_vectors: bool,
 ) -> (Vec<f64>, Vec<Vec<f64>>, usize, bool) {
     let n = diag_src.len();
-    if n == 0 { return (vec![], vec![], 0, true); }
-    if n == 1 { return (vec![diag_src[0]], vec![vec![1.0]], 0, true); }
+    if n == 0 {
+        return (vec![], vec![], 0, true);
+    }
+    if n == 1 {
+        return (vec![diag_src[0]], vec![vec![1.0]], 0, true);
+    }
 
     let mut diag = diag_src.to_vec();
     let mut subdiag = subdiag_src.to_vec();
@@ -1273,7 +1458,9 @@ fn implicit_qr_tridiag_impl(
     // Eigenvector matrix (columns are eigenvectors)
     let mut vecs = if compute_vectors {
         let mut v = vec![vec![0.0; n]; n];
-        for i in 0..n { v[i][i] = 1.0; }
+        for i in 0..n {
+            v[i][i] = 1.0;
+        }
         Some(v)
     } else {
         None
@@ -1292,7 +1479,9 @@ fn implicit_qr_tridiag_impl(
         while hi > 0 && subdiag[hi - 1].abs() == 0.0 {
             hi -= 1;
         }
-        if hi == 0 { break; }
+        if hi == 0 {
+            break;
+        }
 
         let mut block_lo = hi - 1;
         while block_lo > 0 && subdiag[block_lo - 1].abs() != 0.0 {
@@ -1300,8 +1489,9 @@ fn implicit_qr_tridiag_impl(
         }
 
         let dd = (diag[hi - 1] - diag[hi]) / 2.0;
-        let mu = diag[hi] - subdiag[hi - 1].powi(2)
-            / (dd + dd.signum() * (dd * dd + subdiag[hi - 1].powi(2)).sqrt());
+        let mu = diag[hi]
+            - subdiag[hi - 1].powi(2)
+                / (dd + dd.signum() * (dd * dd + subdiag[hi - 1].powi(2)).sqrt());
 
         let mut x = diag[block_lo] - mu;
         let mut z = subdiag[block_lo];
@@ -1318,16 +1508,16 @@ fn implicit_qr_tridiag_impl(
             let dk1 = diag[k + 1];
             let ek = subdiag[k];
 
-            diag[k]     = c * c * dk + 2.0 * c * s * ek + s * s * dk1;
+            diag[k] = c * c * dk + 2.0 * c * s * ek + s * s * dk1;
             diag[k + 1] = s * s * dk - 2.0 * c * s * ek + c * c * dk1;
-            subdiag[k]  = c * s * (dk1 - dk) + (c * c - s * s) * ek;
+            subdiag[k] = c * s * (dk1 - dk) + (c * c - s * s) * ek;
 
             // Apply Givens rotation to eigenvector matrix
             if let Some(ref mut v) = vecs {
                 for i in 0..n {
                     let vk = v[i][k];
                     let vk1 = v[i][k + 1];
-                    v[i][k]     = c * vk + s * vk1;
+                    v[i][k] = c * vk + s * vk1;
                     v[i][k + 1] = -s * vk + c * vk1;
                 }
             }
@@ -1364,99 +1554,181 @@ fn givens(a: f64, b: f64) -> (f64, f64) {
 // Lanczos iteration for sparse symmetric matrices
 // ═══════════════════════════════════════════════════════════════════════
 
-/// Lanczos iteration with full reorthogonalization.
-#[allow(clippy::needless_range_loop)]
-fn lanczos_eigenvalues(
-    mat: &SparseCathedralProbe,
-    k: usize,
-    _max_iter: usize,
-    tol: f64,
-) -> (Vec<f64>, usize, bool) {
+/// The `k` smallest eigenvalues, with multiplicity.
+///
+/// One zero per component is known exactly. The others are found one at a time
+/// by Lanczos on the space orthogonal to those already found, which is what
+/// lets a repeated eigenvalue appear as often as it should.
+fn lanczos_eigenvalues(mat: &SparseCathedralProbe, k: usize) -> (Vec<f64>, usize, bool) {
     let n = mat.node_count();
-    let m = (2 * k + 10).min(n);
+    let links = (0..n).flat_map(|i| {
+        (mat.row_ptr[i]..mat.row_ptr[i + 1])
+            .filter(move |&at| mat.values[at] < 0.0)
+            .map(move |at| (i, mat.col_ind[at]))
+    });
+    let (labels, components) = component_labels(n, links);
 
-    let mut alpha = vec![0.0f64; m];
-    let mut beta = vec![0.0f64; m];
-    let mut q = vec![vec![0.0f64; n]; m + 1];
-
-    let mut rng_state: u64 = 12345;
-    for i in 0..n {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        q[0][i] = (rng_state >> 33) as f64 / (1u64 << 31) as f64;
+    let mut found: Vec<Vec<f64>> = (0..components)
+        .map(|c| {
+            let size = labels.iter().filter(|&&l| l == c).count() as f64;
+            labels
+                .iter()
+                .map(|&l| if l == c { 1.0 / size.sqrt() } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    let mut eigs = vec![0.0; components.min(k)];
+    let mut iterations = 0;
+    let mut converged = true;
+    while eigs.len() < k {
+        let pair = smallest_outside(mat, &found);
+        iterations += pair.steps;
+        converged &= pair.converged;
+        eigs.push(pair.value.max(0.0));
+        found.push(pair.vector);
     }
-    let q0_norm = q[0].iter().map(|&v| v * v).sum::<f64>().sqrt();
-    if q0_norm < 1e-15 {
-        q[0][0] = 1.0;
-    } else {
-        for qi in q[0].iter_mut() {
-            *qi /= q0_norm;
-        }
-    }
-
-    let mut w = vec![0.0f64; n];
-    let mut iters_used = 0;
-    let mut j = 0;
-
-    for iter in 0..m {
-        j = iter;
-        mat.matvec(&q[j], &mut w);
-
-        alpha[j] = (0..n).map(|i| q[j][i] * w[i]).sum();
-
-        for i in 0..n {
-            w[i] -= alpha[j] * q[j][i];
-            if iter > 0 {
-                w[i] -= beta[iter - 1] * q[iter - 1][i];
-            }
-        }
-
-        for _ in 0..2 {
-            for l in 0..=iter {
-                let dot: f64 = (0..n).map(|i| w[i] * q[l][i]).sum();
-                for i in 0..n {
-                    w[i] -= dot * q[l][i];
-                }
-            }
-        }
-
-        let w_norm: f64 = w.iter().map(|&v| v * v).sum::<f64>().sqrt();
-        beta[iter] = w_norm;
-
-        if w_norm < tol {
-            j = iter;
-            iters_used = iter + 1;
-            break;
-        }
-
-        if iter + 1 < m {
-            let inv = 1.0 / w_norm;
-            for i in 0..n {
-                q[iter + 1][i] = w[i] * inv;
-            }
-        }
-        iters_used = iter + 1;
-    }
-
-    let sz = j + 1;
-    let mut t_diag = alpha[..sz].to_vec();
-    let mut t_sub = beta[..sz.saturating_sub(1)].to_vec();
-
-    let (mut eigs, qr_iters, converged) = implicit_qr_tridiag(&mut t_diag, &mut t_sub, tol * 100.0, sz * 30);
-
-    eigs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    for e in &mut eigs {
-        if e.abs() < 1e-10 { *e = 0.0; }
-    }
-
-    let k_actual = k.min(eigs.len());
-    (eigs[..k_actual].to_vec(), iters_used + qr_iters, converged)
+    eigs.sort_by(f64::total_cmp);
+    (eigs, iterations, converged)
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-// Tests
-// ═══════════════════════════════════════════════════════════════════════
+struct Pair {
+    value: f64,
+    vector: Vec<f64>,
+    steps: usize,
+    converged: bool,
+}
+
+/// Largest Krylov space tried before giving up.
+const MAX_KRYLOV: usize = 1000;
+
+fn remove(w: &mut [f64], basis: &[Vec<f64>]) {
+    for q in basis {
+        let along: f64 = w.iter().zip(q).map(|(a, b)| a * b).sum();
+        for (a, b) in w.iter_mut().zip(q) {
+            *a -= along * b;
+        }
+    }
+}
+
+fn norm(v: &[f64]) -> f64 {
+    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+/// The smallest eigenpair orthogonal to `found`. `converged` means its
+/// residual, |Lv - value v|, is tiny next to the largest degree.
+fn smallest_outside(mat: &SparseCathedralProbe, found: &[Vec<f64>]) -> Pair {
+    let n = mat.node_count();
+    let room = (n - found.len()).min(MAX_KRYLOV);
+    let scale = mat.diag.iter().copied().fold(0.0, f64::max);
+
+    let mut state: u64 = 12345 + found.len() as u64;
+    let mut start: Vec<f64> = (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        })
+        .collect();
+    remove(&mut start, found);
+    remove(&mut start, found);
+    let length = norm(&start);
+    start.iter_mut().for_each(|v| *v /= length);
+
+    let mut q = vec![start];
+    let (mut alpha, mut beta) = (Vec::new(), Vec::new());
+    let mut w = vec![0.0; n];
+    let mut check_at = 20;
+    loop {
+        let j = q.len() - 1;
+        mat.matvec(&q[j], &mut w);
+        alpha.push(q[j].iter().zip(&w).map(|(a, b)| a * b).sum::<f64>());
+        // Full reorthogonalization, twice.
+        for _ in 0..2 {
+            remove(&mut w, found);
+            remove(&mut w, &q);
+        }
+        let next = norm(&w);
+        let full = q.len() >= room || next <= 1e-13 * scale;
+
+        if full || q.len() >= check_at {
+            check_at *= 2;
+            let m = q.len();
+            let (values, vectors, _, solved) =
+                implicit_qr_tridiag_with_vectors(alpha.clone(), beta.clone(), 1e-15, m * 60);
+            let low = (0..m)
+                .min_by(|&a, &b| values[a].total_cmp(&values[b]))
+                .unwrap_or(0);
+            let mut vector = vec![0.0; n];
+            for (i, basis) in q.iter().enumerate() {
+                for (v, b) in vector.iter_mut().zip(basis) {
+                    *v += vectors[i][low] * b;
+                }
+            }
+            let mut product = vec![0.0; n];
+            mat.matvec(&vector, &mut product);
+            let residual: Vec<f64> = product
+                .iter()
+                .zip(&vector)
+                .map(|(p, v)| p - values[low] * v)
+                .collect();
+            let converged = solved && norm(&residual) <= 1e-9 * scale;
+            if converged || full {
+                return Pair {
+                    value: values[low],
+                    vector,
+                    steps: m,
+                    converged,
+                };
+            }
+        }
+
+        beta.push(next);
+        q.push(w.iter().map(|v| v / next).collect());
+    }
+}
+
+/// Weights must be finite and not negative.
+fn check_weight(weight: f64) -> Result<(), CathedralError> {
+    if weight.is_finite() && weight >= 0.0 {
+        Ok(())
+    } else {
+        Err(CathedralError::InvalidMatrix(format!(
+            "edge weight {weight} must be finite and not negative"
+        )))
+    }
+}
+
+/// The component of each of `n` nodes joined by `links`, and their number.
+fn component_labels(n: usize, links: impl Iterator<Item = (usize, usize)>) -> (Vec<usize>, usize) {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (i, j) in links {
+        let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+        parent[a.max(b)] = a.min(b);
+    }
+    let mut labels = vec![0; n];
+    let mut count = 0;
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        if r == i {
+            labels[i] = count;
+            count += 1;
+        } else {
+            labels[i] = labels[r];
+        }
+    }
+    (labels, count)
+}
 
 #[cfg(test)]
+#[allow(clippy::needless_range_loop, clippy::erasing_op, clippy::identity_op)]
 mod tests {
     use super::*;
 
@@ -1475,7 +1747,7 @@ mod tests {
         let mut g = CathedralProbe::new(names.iter().map(|s| s.as_str()).collect());
         for i in 0..n {
             for j in (i + 1)..n {
-                g.connect(&names[i], &names[j], 1.0);
+                g.connect(&names[i], &names[j], 1.0).unwrap();
             }
         }
         g
@@ -1486,7 +1758,7 @@ mod tests {
         let names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
         let mut g = CathedralProbe::new(names.iter().map(|s| s.as_str()).collect());
         for i in 0..n - 1 {
-            g.connect(&names[i], &names[i + 1], 1.0);
+            g.connect(&names[i], &names[i + 1], 1.0).unwrap();
         }
         g
     }
@@ -1496,7 +1768,7 @@ mod tests {
         let names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
         let mut g = CathedralProbe::new(names.iter().map(|s| s.as_str()).collect());
         for i in 1..n {
-            g.connect(&names[0], &names[i], 1.0);
+            g.connect(&names[0], &names[i], 1.0).unwrap();
         }
         g
     }
@@ -1506,7 +1778,7 @@ mod tests {
         let names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
         let mut g = CathedralProbe::new(names.iter().map(|s| s.as_str()).collect());
         for i in 0..n {
-            g.connect(&names[i], &names[(i + 1) % n], 1.0);
+            g.connect(&names[i], &names[(i + 1) % n], 1.0).unwrap();
         }
         g
     }
@@ -1523,8 +1795,8 @@ mod tests {
     #[test]
     fn test_add_edges() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c"]);
-        p.connect("a", "b", 1.0);
-        p.connect("b", "c", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("b", "c", 1.0).unwrap();
         assert_eq!(p.edge_count(), 2);
     }
 
@@ -1627,7 +1899,7 @@ mod tests {
     #[test]
     fn test_k2_spectrum_exact() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         let spec = p.spectrum();
         assert_eq!(spec.len(), 2);
         assert!(spec[0].abs() < 0.01);
@@ -1644,7 +1916,7 @@ mod tests {
     #[test]
     fn test_weighted_k2_exact() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 3.5);
+        p.connect("a", "b", 3.5).unwrap();
         let spec = p.spectrum();
         assert!(spec[0].abs() < 0.01);
         assert!(rel_close(spec[1], 7.0, 0.01));
@@ -1679,7 +1951,7 @@ mod tests {
     #[test]
     fn test_spectrum_result_fiedler() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         let result = p.spectrum_result();
         assert!(rel_close(result.fiedler_value().unwrap(), 2.0, 0.01));
     }
@@ -1695,7 +1967,7 @@ mod tests {
     #[test]
     fn test_fiedler_connected() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         assert!(rel_close(p.fiedler_value(), 2.0, 0.01));
     }
 
@@ -1708,22 +1980,22 @@ mod tests {
     #[test]
     fn test_is_connected() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c"]);
-        p.connect("a", "b", 1.0);
-        p.connect("b", "c", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("b", "c", 1.0).unwrap();
         assert!(p.is_connected());
     }
 
     #[test]
     fn test_is_not_connected() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         assert!(!p.is_connected());
     }
 
     #[test]
     fn test_connected_components_disconnected() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c", "d"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         assert!(p.connected_components() >= 2);
     }
 
@@ -1738,7 +2010,7 @@ mod tests {
     #[test]
     fn test_cheeger_bounds() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         let ub = p.cheeger_upper_bound();
         let lb = p.cheeger_lower_bound();
         assert!(ub >= 0.0);
@@ -1749,7 +2021,7 @@ mod tests {
     #[test]
     fn test_cheeger_legacy_alias() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         #[allow(deprecated)]
         let c = p.cheeger_constant();
         assert_eq!(c, p.cheeger_upper_bound());
@@ -1758,7 +2030,8 @@ mod tests {
     #[test]
     fn test_cheeger_k3_exact() {
         let p = complete_graph(3);
-        assert!(rel_close(p.cheeger_upper_bound(), 6.0_f64.sqrt(), 0.02));
+        // sqrt(2 * max degree * lambda_2); 0.2.0 expected sqrt(6), which left out the degree.
+        assert!(rel_close(p.cheeger_upper_bound(), 12.0_f64.sqrt(), 0.02));
         assert!(rel_close(p.cheeger_lower_bound(), 1.5, 0.02));
     }
 
@@ -1767,7 +2040,7 @@ mod tests {
     #[test]
     fn test_fragility_connected() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         assert!(p.fragility_index().is_finite());
         assert!(rel_close(p.fragility_index(), 0.5, 0.01));
     }
@@ -1783,8 +2056,8 @@ mod tests {
     #[test]
     fn test_total_weight() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c"]);
-        p.connect("a", "b", 2.0);
-        p.connect("b", "c", 3.0);
+        p.connect("a", "b", 2.0).unwrap();
+        p.connect("b", "c", 3.0).unwrap();
         assert!((p.total_weight() - 5.0).abs() < 0.01);
     }
 
@@ -1797,15 +2070,15 @@ mod tests {
     #[test]
     fn test_weighted_edges() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c"]);
-        p.connect("a", "b", 10.0);
-        p.connect("b", "c", 0.1);
+        p.connect("a", "b", 10.0).unwrap();
+        p.connect("b", "c", 0.1).unwrap();
         assert!(p.fiedler_value() > 0.0);
     }
 
     #[test]
     fn test_two_nodes_zero_weight() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 0.0);
+        p.connect("a", "b", 0.0).unwrap();
         assert!(p.fiedler_value() < 0.01);
     }
 
@@ -1814,8 +2087,8 @@ mod tests {
     #[test]
     fn test_component_importance() {
         let mut p = CathedralProbe::new(vec!["hub", "s1", "s2"]);
-        p.connect("hub", "s1", 1.0);
-        p.connect("hub", "s2", 1.0);
+        p.connect("hub", "s1", 1.0).unwrap();
+        p.connect("hub", "s2", 1.0).unwrap();
         let imp = p.component_importance();
         assert!(imp.contains_key("hub"));
         assert!(imp.contains_key("s1"));
@@ -1825,8 +2098,8 @@ mod tests {
     #[test]
     fn test_bottlenecks() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c"]);
-        p.connect("a", "b", 1.0);
-        p.connect("b", "c", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("b", "c", 1.0).unwrap();
         let bn = p.bottlenecks();
         assert_eq!(bn.len(), 2);
     }
@@ -1840,7 +2113,7 @@ mod tests {
     #[test]
     fn test_algebraic_connectivity_alias() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         assert!((p.algebraic_connectivity() - p.fiedler_value()).abs() < 1e-10);
     }
 
@@ -1896,10 +2169,10 @@ mod tests {
     #[test]
     fn test_sparse_vs_dense_agreement() {
         let mut dense = CathedralProbe::new(vec!["a", "b", "c", "d"]);
-        dense.connect("a", "b", 1.0);
-        dense.connect("b", "c", 2.0);
-        dense.connect("c", "d", 1.0);
-        dense.connect("a", "d", 3.0);
+        dense.connect("a", "b", 1.0).unwrap();
+        dense.connect("b", "c", 2.0).unwrap();
+        dense.connect("c", "d", 1.0).unwrap();
+        dense.connect("a", "d", 3.0).unwrap();
 
         let sparse = SparseCathedralProbe::from(&dense);
         let dense_f = dense.fiedler_value();
@@ -1912,9 +2185,7 @@ mod tests {
 
     #[test]
     fn test_sparse_spectrum_top_k() {
-        let edges: Vec<(usize, usize, f64)> = (0..9)
-            .map(|i| (i, i + 1, 1.0))
-            .collect();
+        let edges: Vec<(usize, usize, f64)> = (0..9).map(|i| (i, i + 1, 1.0)).collect();
         let sparse = SparseCathedralProbe::from_edges(10, &edges);
         let result = sparse.spectrum_top_k(3).unwrap();
         assert_eq!(result.eigenvalues.len(), 3);
@@ -1943,32 +2214,38 @@ mod tests {
     #[test]
     fn test_directed_cycle_3_fiedler() {
         let mut dg = DirectedCathedralProbe::new(vec!["a", "b", "c"]);
-        dg.add_edge("a", "b", 1.0);
-        dg.add_edge("b", "c", 1.0);
-        dg.add_edge("c", "a", 1.0);
+        dg.add_edge("a", "b", 1.0).unwrap();
+        dg.add_edge("b", "c", 1.0).unwrap();
+        dg.add_edge("c", "a", 1.0).unwrap();
         let f = dg.fiedler_value();
-        assert!(f > 0.0, "Strongly connected directed cycle should have Fiedler > 0, got {f}");
+        assert!(
+            f > 0.0,
+            "Strongly connected directed cycle should have Fiedler > 0, got {f}"
+        );
     }
 
     #[test]
     fn test_directed_disconnected_fiedler() {
         let mut dg = DirectedCathedralProbe::new(vec!["a", "b", "c"]);
-        dg.add_edge("a", "b", 1.0);
-        dg.add_edge("a", "c", 1.0);
+        dg.add_edge("a", "b", 1.0).unwrap();
+        dg.add_edge("a", "c", 1.0).unwrap();
         let f = dg.fiedler_value();
         let mut dg2 = DirectedCathedralProbe::new(vec!["a", "b", "c"]);
-        dg2.add_edge("a", "b", 1.0);
-        dg2.add_edge("b", "c", 1.0);
-        dg2.add_edge("c", "a", 1.0);
+        dg2.add_edge("a", "b", 1.0).unwrap();
+        dg2.add_edge("b", "c", 1.0).unwrap();
+        dg2.add_edge("c", "a", 1.0).unwrap();
         let f2 = dg2.fiedler_value();
-        assert!(f2 > f, "Strongly connected Fiedler ({f2}) should exceed weakly connected ({f})");
+        assert!(
+            f2 > f,
+            "Strongly connected Fiedler ({f2}) should exceed weakly connected ({f})"
+        );
     }
 
     #[test]
     fn test_directed_spectrum_result() {
         let mut dg = DirectedCathedralProbe::new(vec!["x", "y"]);
-        dg.add_edge("x", "y", 1.0);
-        dg.add_edge("y", "x", 1.0);
+        dg.add_edge("x", "y", 1.0).unwrap();
+        dg.add_edge("y", "x", 1.0).unwrap();
         let result = dg.spectrum_result();
         assert_eq!(result.eigenvalues.len(), 2);
         assert!(result.eigenvalues[0].abs() < 0.1);
@@ -2025,10 +2302,10 @@ mod tests {
     #[test]
     fn test_tridiag_preserves_trace() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c", "d"]);
-        p.connect("a", "b", 1.0);
-        p.connect("b", "c", 2.0);
-        p.connect("c", "d", 1.0);
-        p.connect("a", "d", 3.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("b", "c", 2.0).unwrap();
+        p.connect("c", "d", 1.0).unwrap();
+        p.connect("a", "d", 3.0).unwrap();
         let lap = p.build_laplacian();
         let trace_orig: f64 = (0..4).map(|i| lap[i][i]).sum();
         let mut diag = vec![0.0; 4];
@@ -2041,9 +2318,9 @@ mod tests {
     #[test]
     fn test_tridiag_preserves_frobenius() {
         let mut p = CathedralProbe::new(vec!["a", "b", "c"]);
-        p.connect("a", "b", 1.0);
-        p.connect("b", "c", 1.0);
-        p.connect("a", "c", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("b", "c", 1.0).unwrap();
+        p.connect("a", "c", 1.0).unwrap();
         let lap = p.build_laplacian();
         let frob_orig: f64 = lap.iter().flat_map(|row| row.iter()).map(|&v| v * v).sum();
         let mut diag = vec![0.0; 3];
@@ -2067,7 +2344,7 @@ mod tests {
     fn test_effective_resistance_k2() {
         // K₂ with weight 1: R_eff(0,1) = 1/w = 1.0
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         let r = p.effective_resistance(0, 1);
         assert!(rel_close(r, 1.0, 0.02), "K₂ R_eff = {r} (expected 1.0)");
     }
@@ -2076,9 +2353,12 @@ mod tests {
     fn test_effective_resistance_weighted() {
         // K₂ with weight 2: R_eff = 1/2 = 0.5
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 2.0);
+        p.connect("a", "b", 2.0).unwrap();
         let r = p.effective_resistance(0, 1);
-        assert!(rel_close(r, 0.5, 0.02), "Weighted K₂ R_eff = {r} (expected 0.5)");
+        assert!(
+            rel_close(r, 0.5, 0.02),
+            "Weighted K₂ R_eff = {r} (expected 0.5)"
+        );
     }
 
     #[test]
@@ -2092,7 +2372,10 @@ mod tests {
         // K₃: R_eff = 2/3 for all pairs (complete graph R_eff = 2/n)
         let p = complete_graph(3);
         let r = p.effective_resistance(0, 1);
-        assert!(rel_close(r, 2.0 / 3.0, 0.02), "K₃ R_eff = {r} (expected 0.667)");
+        assert!(
+            rel_close(r, 2.0 / 3.0, 0.02),
+            "K₃ R_eff = {r} (expected 0.667)"
+        );
     }
 
     #[test]
@@ -2110,7 +2393,10 @@ mod tests {
         let r01 = p.effective_resistance(0, 1);
         let r12 = p.effective_resistance(1, 2);
         let r02 = p.effective_resistance(0, 2);
-        assert!(r02 <= r01 + r12 + 0.01, "Triangle inequality: {r02} > {r01} + {r12}");
+        assert!(
+            r02 <= r01 + r12 + 0.01,
+            "Triangle inequality: {r02} > {r01} + {r12}"
+        );
     }
 
     #[test]
@@ -2120,7 +2406,10 @@ mod tests {
         let r01 = p.effective_resistance(0, 1);
         let r12 = p.effective_resistance(1, 2);
         let r02 = p.effective_resistance(0, 2);
-        assert!(rel_close(r02, r01 + r12, 0.02), "P₃ series: {r02} != {r01} + {r12}");
+        assert!(
+            rel_close(r02, r01 + r12, 0.02),
+            "P₃ series: {r02} != {r01} + {r12}"
+        );
     }
 
     // ─── Kirchhoff index ───────────────────────────────────────
@@ -2184,11 +2473,18 @@ mod tests {
         let p = complete_graph(3);
         let emb = p.spectral_embedding(2);
         // All nodes should have same embedding magnitude (symmetric graph)
-        let norms: Vec<f64> = emb.iter()
+        let norms: Vec<f64> = emb
+            .iter()
             .map(|v| v.iter().map(|x| x * x).sum::<f64>().sqrt())
             .collect();
-        let max_diff = norms.iter().map(|n| (n - norms[0]).abs()).fold(0.0f64, f64::max);
-        assert!(max_diff < 0.05, "K₃ embedding norms should be equal, diff = {max_diff}");
+        let max_diff = norms
+            .iter()
+            .map(|n| (n - norms[0]).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_diff < 0.05,
+            "K₃ embedding norms should be equal, diff = {max_diff}"
+        );
     }
 
     #[test]
@@ -2228,15 +2524,15 @@ mod tests {
         // Two cliques connected by a single edge
         let mut p = CathedralProbe::new(vec!["a", "b", "c", "d", "e", "f"]);
         // Clique 1: a, b, c
-        p.connect("a", "b", 1.0);
-        p.connect("b", "c", 1.0);
-        p.connect("a", "c", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("b", "c", 1.0).unwrap();
+        p.connect("a", "c", 1.0).unwrap();
         // Clique 2: d, e, f
-        p.connect("d", "e", 1.0);
-        p.connect("e", "f", 1.0);
-        p.connect("d", "f", 1.0);
+        p.connect("d", "e", 1.0).unwrap();
+        p.connect("e", "f", 1.0).unwrap();
+        p.connect("d", "f", 1.0).unwrap();
         // Bridge
-        p.connect("c", "d", 0.1);
+        p.connect("c", "d", 0.1).unwrap();
 
         let clusters = p.spectral_cluster(2);
         assert_eq!(clusters.len(), 6);
@@ -2295,7 +2591,7 @@ mod tests {
     #[test]
     fn test_community_profile_two_nodes() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         let profile = p.community_profile();
         assert_eq!(profile.len(), 1); // n/2 = 1
         assert_eq!(profile[0].0, 1);
@@ -2325,7 +2621,10 @@ mod tests {
         // Both edges have equal sensitivity in P₃ (by symmetry)
         let s0 = sens[0].2;
         let s1 = sens[1].2;
-        assert!((s0 - s1).abs() < 0.05, "P₃ sensitivities should be equal: {s0} vs {s1}");
+        assert!(
+            (s0 - s1).abs() < 0.05,
+            "P₃ sensitivities should be equal: {s0} vs {s1}"
+        );
     }
 
     #[test]
@@ -2347,10 +2646,10 @@ mod tests {
     fn test_fiedler_sensitivity_bridge_edge() {
         // Two cliques connected by a bridge — bridge should have highest sensitivity
         let mut p = CathedralProbe::new(vec!["a", "b", "c", "d"]);
-        p.connect("a", "b", 1.0);
-        p.connect("b", "c", 1.0);
-        p.connect("c", "d", 1.0);
-        p.connect("a", "c", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("b", "c", 1.0).unwrap();
+        p.connect("c", "d", 1.0).unwrap();
+        p.connect("a", "c", 1.0).unwrap();
         let sens = p.fiedler_sensitivity();
         // The bridge-like edge (b,d or similar) should stand out
         assert!(!sens.is_empty());
@@ -2407,7 +2706,10 @@ mod tests {
         for i in 0..vecs.len() {
             for j in (i + 1)..vecs.len() {
                 let dot: f64 = vecs[i].iter().zip(&vecs[j]).map(|(&a, &b)| a * b).sum();
-                assert!(dot.abs() < 0.05, "vecs[{i}]·vecs[{j}] = {dot} (should be ~0)");
+                assert!(
+                    dot.abs() < 0.05,
+                    "vecs[{i}]·vecs[{j}] = {dot} (should be ~0)"
+                );
             }
         }
     }
@@ -2418,7 +2720,10 @@ mod tests {
         let (_, vecs) = p.full_eigen();
         for (k, v) in vecs.iter().enumerate() {
             let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-            assert!((norm - 1.0).abs() < 0.05, "vec[{k}] norm = {norm} (should be 1.0)");
+            assert!(
+                (norm - 1.0).abs() < 0.05,
+                "vec[{k}] norm = {norm} (should be 1.0)"
+            );
         }
     }
 
@@ -2451,7 +2756,8 @@ mod tests {
         for i in 0..4 {
             assert!(
                 (vecs[0][i].abs() - expected).abs() < 0.05,
-                "v₀[{i}] = {} (expected ±{expected})", vecs[0][i]
+                "v₀[{i}] = {} (expected ±{expected})",
+                vecs[0][i]
             );
         }
     }
@@ -2502,7 +2808,8 @@ mod tests {
         ];
         let result = CathedralProbe::from_matrix(&weights);
         assert!(result.is_err());
-        if let Err(CathedralError::InvalidMatrix(_)) = result {} else {
+        if let Err(CathedralError::InvalidMatrix(_)) = result {
+        } else {
             panic!("Expected InvalidMatrix error");
         }
     }
@@ -2580,8 +2887,8 @@ mod tests {
     fn test_per_component_disconnected() {
         // Two disconnected edges: 0-1 and 2-3
         let mut p = CathedralProbe::new(vec!["a", "b", "c", "d"]);
-        p.connect("a", "b", 1.0);
-        p.connect("c", "d", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("c", "d", 1.0).unwrap();
         let components = p.per_component_analysis();
         assert_eq!(components.len(), 2);
         for comp in &components {
@@ -2594,7 +2901,7 @@ mod tests {
     fn test_per_component_isolated_nodes() {
         // 4 nodes, only one edge 0-1
         let mut p = CathedralProbe::new(vec!["a", "b", "c", "d"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         let components = p.per_component_analysis();
         assert_eq!(components.len(), 3); // {a,b}, {c}, {d}
         let mut sizes: Vec<usize> = components.iter().map(|c| c.size).collect();
@@ -2622,15 +2929,15 @@ mod tests {
         // Two triangles connected by a bridge
         let mut p = CathedralProbe::new(vec!["a", "b", "c", "d", "e", "f"]);
         // Triangle 1
-        p.connect("a", "b", 1.0);
-        p.connect("b", "c", 1.0);
-        p.connect("a", "c", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
+        p.connect("b", "c", 1.0).unwrap();
+        p.connect("a", "c", 1.0).unwrap();
         // Triangle 2
-        p.connect("d", "e", 1.0);
-        p.connect("e", "f", 1.0);
-        p.connect("d", "f", 1.0);
+        p.connect("d", "e", 1.0).unwrap();
+        p.connect("e", "f", 1.0).unwrap();
+        p.connect("d", "f", 1.0).unwrap();
         // Bridge
-        p.connect("c", "d", 0.1);
+        p.connect("c", "d", 0.1).unwrap();
 
         // Whole graph is connected → 1 component
         let components = p.per_component_analysis();
@@ -2700,7 +3007,7 @@ mod tests {
     #[test]
     fn test_to_json_output() {
         let mut p = CathedralProbe::new(vec!["a", "b"]);
-        p.connect("a", "b", 1.0);
+        p.connect("a", "b", 1.0).unwrap();
         let json = p.to_json().unwrap();
         assert!(json.contains("\"eigenvalues\""));
         assert!(json.contains("\"converged\""));
