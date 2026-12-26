@@ -27,16 +27,16 @@ fn main() {
     let mut graph = CathedralProbe::new(
         (0..n_accounts)
             .map(|i| match i {
-                0  => "alice_normal",
-                1  => "bob_normal",
-                2  => "carol_normal",
-                3  => "dave_normal",
-                4  => "eve_normal",
-                5  => "frank_normal",
-                6  => "grace_normal",
-                7  => "henry_normal",
-                8  => "ivy_normal",
-                9  => "jack_normal",
+                0 => "alice_normal",
+                1 => "bob_normal",
+                2 => "carol_normal",
+                3 => "dave_normal",
+                4 => "eve_normal",
+                5 => "frank_normal",
+                6 => "grace_normal",
+                7 => "henry_normal",
+                8 => "ivy_normal",
+                9 => "jack_normal",
                 10 => "suspicious_sarah",
                 11 => "suspicious_tom",
                 12 => "suspicious_umar",
@@ -51,7 +51,7 @@ fn main() {
                 21 => "dormant_one",
                 22 => "dormant_two",
                 23 => "dormant_three",
-                _  => unreachable!(),
+                _ => unreachable!(),
             })
             .collect(),
     );
@@ -156,10 +156,7 @@ fn main() {
             .collect();
         println!(
             "  Component {}: {} nodes, Fiedler={:.4}, Cheeger upper={:.4}",
-            i,
-            comp.size,
-            comp.fiedler_value,
-            comp.cheeger_upper
+            i, comp.size, comp.fiedler_value, comp.cheeger_upper
         );
         if comp.nodes.len() <= 25 {
             println!("    Nodes: {:?}", names);
@@ -170,15 +167,18 @@ fn main() {
 
     println!("\n[3] CRITICAL ACCOUNTS (Component Importance)");
     println!("──────────────────────────────────────────");
-    let mut importance: Vec<(String, f64)> = graph
-        .component_importance()
-        .into_iter()
-        .collect();
+    let mut importance: Vec<(String, f64)> = graph.component_importance().into_iter().collect();
     importance.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
 
     println!("  Top 10 most critical accounts by Fiedler drop if removed:");
     for (i, (name, score)) in importance.iter().take(10).enumerate() {
-        let flag = if score > &2.0 { " ⚠️ HIGH" } else if score > &1.0 { " ⚡ MEDIUM" } else { "" };
+        let flag = if score > &2.0 {
+            " ⚠️ HIGH"
+        } else if score > &1.0 {
+            " ⚡ MEDIUM"
+        } else {
+            ""
+        };
         println!("  {}. {} — drop={:.4}{}", i + 1, name, score, flag);
     }
 
@@ -199,7 +199,13 @@ fn main() {
     let bottlenecks = graph.bottlenecks();
     println!("  Top 10 bottleneck edges:");
     for (i, (a, b, drop)) in bottlenecks.iter().take(10).enumerate() {
-        let flag = if drop > &5.0 { " ⚠️ CRITICAL" } else if drop > &1.0 { " ⚡ SIGNIFICANT" } else { "" };
+        let flag = if drop > &5.0 {
+            " ⚠️ CRITICAL"
+        } else if drop > &1.0 {
+            " ⚡ SIGNIFICANT"
+        } else {
+            ""
+        };
         println!("  {}. {} ↔ {} — drop={:.4}{}", i + 1, a, b, drop, flag);
     }
 
@@ -273,16 +279,28 @@ fn main() {
     println!("    Sarah ↔ Wu:       {:.4} (should be LOW)", r_sarah_wu);
 
     println!("  Cross-community (normal ↔ suspicious):");
-    println!("    Alice ↔ Sarah:    {:.4} (should be HIGH)", r_alice_sarah);
-    println!("    Jack ↔ Sarah:     {:.4} (should be MODERATE: single bridge)", r_jack_sarah);
+    println!(
+        "    Alice ↔ Sarah:    {:.4} (should be HIGH)",
+        r_alice_sarah
+    );
+    println!(
+        "    Jack ↔ Sarah:     {:.4} (should be MODERATE: single bridge)",
+        r_jack_sarah
+    );
 
     println!("  Mule network:");
     println!("    Sarah ↔ MuleA:    {:.4}", r_sarah_mule);
     println!("    MuleA ↔ Gateway:  {:.4}", r_mule_ext);
 
     println!("  Dormant accounts:");
-    println!("    Alice ↔ Dormant1: {:.4} (should be INF or very HIGH)", r_dormant);
-    println!("    Dormant1↔Dormant2:{:.4} (should be INF)", r_dormant_pair);
+    println!(
+        "    Alice ↔ Dormant1: {:.4} (should be INF or very HIGH)",
+        r_dormant
+    );
+    println!(
+        "    Dormant1↔Dormant2:{:.4} (should be INF)",
+        r_dormant_pair
+    );
 
     // ── 7. Kirchhoff Index ─────────────────────────────────────────
 
@@ -447,42 +465,89 @@ fn main() {
         let mut sg = CathedralProbe::new(names);
         for &(i, j, w) in &[
             // normal
-            (0, 1, 0.8), (1, 2, 0.6), (2, 3, 0.7), (3, 4, 0.5),
-            (4, 5, 0.9), (5, 6, 0.6), (6, 7, 0.8), (7, 8, 0.5),
-            (8, 9, 0.7), (0, 4, 0.3),
+            (0, 1, 0.8),
+            (1, 2, 0.6),
+            (2, 3, 0.7),
+            (3, 4, 0.5),
+            (4, 5, 0.9),
+            (5, 6, 0.6),
+            (6, 7, 0.8),
+            (7, 8, 0.5),
+            (8, 9, 0.7),
+            (0, 4, 0.3),
             // suspicious
-            (10, 11, 12.0), (10, 12, 11.5), (10, 13, 10.0),
-            (10, 14, 13.0), (11, 12, 9.5), (11, 13, 8.0),
-            (11, 14, 11.0), (12, 13, 10.5), (12, 14, 9.0),
+            (10, 11, 12.0),
+            (10, 12, 11.5),
+            (10, 13, 10.0),
+            (10, 14, 13.0),
+            (11, 12, 9.5),
+            (11, 13, 8.0),
+            (11, 14, 11.0),
+            (12, 13, 10.5),
+            (12, 14, 9.0),
             (13, 14, 12.5),
             // mules
-            (10, 15, 7.0), (11, 16, 8.0), (12, 17, 6.5),
-            (13, 18, 7.5), (14, 19, 6.0),
+            (10, 15, 7.0),
+            (11, 16, 8.0),
+            (12, 17, 6.5),
+            (13, 18, 7.5),
+            (14, 19, 6.0),
             // cash out
-            (15, 20, 7.0), (16, 20, 8.0), (17, 20, 6.5),
-            (18, 20, 7.5), (19, 20, 6.0),
+            (15, 20, 7.0),
+            (16, 20, 8.0),
+            (17, 20, 6.5),
+            (18, 20, 7.5),
+            (19, 20, 6.0),
             // bridge
             (9, 10, 0.1),
         ] {
             let a = match i {
-                0 => "alice_normal", 1 => "bob_normal", 2 => "carol_normal", 3 => "dave_normal",
-                4 => "eve_normal", 5 => "frank_normal", 6 => "grace_normal", 7 => "henry_normal",
-                8 => "ivy_normal", 9 => "jack_normal",
-                10 => "suspicious_sarah", 11 => "suspicious_tom", 12 => "suspicious_umar",
-                13 => "suspicious_vera", 14 => "suspicious_wu",
-                15 => "mule_alpha", 16 => "mule_beta", 17 => "mule_gamma",
-                18 => "mule_delta", 19 => "mule_epsilon",
-                20 => "external_gateway", _ => unreachable!(),
+                0 => "alice_normal",
+                1 => "bob_normal",
+                2 => "carol_normal",
+                3 => "dave_normal",
+                4 => "eve_normal",
+                5 => "frank_normal",
+                6 => "grace_normal",
+                7 => "henry_normal",
+                8 => "ivy_normal",
+                9 => "jack_normal",
+                10 => "suspicious_sarah",
+                11 => "suspicious_tom",
+                12 => "suspicious_umar",
+                13 => "suspicious_vera",
+                14 => "suspicious_wu",
+                15 => "mule_alpha",
+                16 => "mule_beta",
+                17 => "mule_gamma",
+                18 => "mule_delta",
+                19 => "mule_epsilon",
+                20 => "external_gateway",
+                _ => unreachable!(),
             };
             let b = match j {
-                0 => "alice_normal", 1 => "bob_normal", 2 => "carol_normal", 3 => "dave_normal",
-                4 => "eve_normal", 5 => "frank_normal", 6 => "grace_normal", 7 => "henry_normal",
-                8 => "ivy_normal", 9 => "jack_normal",
-                10 => "suspicious_sarah", 11 => "suspicious_tom", 12 => "suspicious_umar",
-                13 => "suspicious_vera", 14 => "suspicious_wu",
-                15 => "mule_alpha", 16 => "mule_beta", 17 => "mule_gamma",
-                18 => "mule_delta", 19 => "mule_epsilon",
-                20 => "external_gateway", _ => unreachable!(),
+                0 => "alice_normal",
+                1 => "bob_normal",
+                2 => "carol_normal",
+                3 => "dave_normal",
+                4 => "eve_normal",
+                5 => "frank_normal",
+                6 => "grace_normal",
+                7 => "henry_normal",
+                8 => "ivy_normal",
+                9 => "jack_normal",
+                10 => "suspicious_sarah",
+                11 => "suspicious_tom",
+                12 => "suspicious_umar",
+                13 => "suspicious_vera",
+                14 => "suspicious_wu",
+                15 => "mule_alpha",
+                16 => "mule_beta",
+                17 => "mule_gamma",
+                18 => "mule_delta",
+                19 => "mule_epsilon",
+                20 => "external_gateway",
+                _ => unreachable!(),
             };
             sg.connect(a, b, w);
         }
@@ -492,22 +557,47 @@ fn main() {
 
     println!();
     println!("  🕵️  Dense suspicious subgraph (S₁₀–S₁₄):");
-    println!("       Internal Fiedler = {:.4}  (very tight-knit = suspicious)", dense_fiedler);
+    println!(
+        "       Internal Fiedler = {:.4}  (very tight-knit = suspicious)",
+        dense_fiedler
+    );
     println!("       Full-network Fiedler = {:.4}", fiedler);
     println!();
-    println!("  💰 Top importance accounts: {:?}",
-        importance.iter().take(3).map(|(n, _)| n.as_str()).collect::<Vec<_>>());
+    println!(
+        "  💰 Top importance accounts: {:?}",
+        importance
+            .iter()
+            .take(3)
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+    );
     println!();
-    println!("  🔗 Key bottlenecks: {:?}",
-        bottlenecks.iter().take(3).map(|(a, b, _)| format!("{}↔{}", a, b)).collect::<Vec<_>>());
+    println!(
+        "  🔗 Key bottlenecks: {:?}",
+        bottlenecks
+            .iter()
+            .take(3)
+            .map(|(a, b, _)| format!("{}↔{}", a, b))
+            .collect::<Vec<_>>()
+    );
     println!();
-    println!("  📊 Spectral clustering identified {} groups", clusters.len());
+    println!(
+        "  📊 Spectral clustering identified {} groups",
+        clusters.len()
+    );
     println!("     (should isolate suspicious cluster as its own group)");
     println!();
     println!("  🔌 Dormant accounts isolated: {}", dormant.len());
     println!();
-    println!("  ⚡ Condition number: κ = {:.2} {}", kappa,
-        if kappa > 100.0 { "— near-disconnected, watch the thin bridge" } else { "— stable" });
+    println!(
+        "  ⚡ Condition number: κ = {:.2} {}",
+        kappa,
+        if kappa > 100.0 {
+            "— near-disconnected, watch the thin bridge"
+        } else {
+            "— stable"
+        }
+    );
 
     println!("\n  ───────────────────────────────");
     println!("  VERDICT: Suspicious activity detected via spectral analysis");
