@@ -58,46 +58,78 @@ fn main() {
 
     // Normal transactions: salary-like patterns (weekly, consistent)
     // edge weight = normalized monthly volume (scale ~1.0)
-    graph.connect("alice_normal", "bob_normal", 0.8);
-    graph.connect("bob_normal", "carol_normal", 0.6);
-    graph.connect("carol_normal", "dave_normal", 0.7);
-    graph.connect("dave_normal", "eve_normal", 0.5);
-    graph.connect("eve_normal", "frank_normal", 0.9);
-    graph.connect("frank_normal", "grace_normal", 0.6);
-    graph.connect("grace_normal", "henry_normal", 0.8);
-    graph.connect("henry_normal", "ivy_normal", 0.5);
-    graph.connect("ivy_normal", "jack_normal", 0.7);
-    graph.connect("alice_normal", "eve_normal", 0.3); // occasional cross-link
+    graph.connect("alice_normal", "bob_normal", 0.8).unwrap();
+    graph.connect("bob_normal", "carol_normal", 0.6).unwrap();
+    graph.connect("carol_normal", "dave_normal", 0.7).unwrap();
+    graph.connect("dave_normal", "eve_normal", 0.5).unwrap();
+    graph.connect("eve_normal", "frank_normal", 0.9).unwrap();
+    graph.connect("frank_normal", "grace_normal", 0.6).unwrap();
+    graph.connect("grace_normal", "henry_normal", 0.8).unwrap();
+    graph.connect("henry_normal", "ivy_normal", 0.5).unwrap();
+    graph.connect("ivy_normal", "jack_normal", 0.7).unwrap();
+    graph.connect("alice_normal", "eve_normal", 0.3).unwrap(); // occasional cross-link
 
     // Suspicious cluster: dense mutual transfers (layering)
     // high connectivity + large weights = money laundering pattern
-    graph.connect("suspicious_sarah", "suspicious_tom", 12.0);
-    graph.connect("suspicious_sarah", "suspicious_umar", 11.5);
-    graph.connect("suspicious_sarah", "suspicious_vera", 10.0);
-    graph.connect("suspicious_sarah", "suspicious_wu", 13.0);
-    graph.connect("suspicious_tom", "suspicious_umar", 9.5);
-    graph.connect("suspicious_tom", "suspicious_vera", 8.0);
-    graph.connect("suspicious_tom", "suspicious_wu", 11.0);
-    graph.connect("suspicious_umar", "suspicious_vera", 10.5);
-    graph.connect("suspicious_umar", "suspicious_wu", 9.0);
-    graph.connect("suspicious_vera", "suspicious_wu", 12.5);
+    graph
+        .connect("suspicious_sarah", "suspicious_tom", 12.0)
+        .unwrap();
+    graph
+        .connect("suspicious_sarah", "suspicious_umar", 11.5)
+        .unwrap();
+    graph
+        .connect("suspicious_sarah", "suspicious_vera", 10.0)
+        .unwrap();
+    graph
+        .connect("suspicious_sarah", "suspicious_wu", 13.0)
+        .unwrap();
+    graph
+        .connect("suspicious_tom", "suspicious_umar", 9.5)
+        .unwrap();
+    graph
+        .connect("suspicious_tom", "suspicious_vera", 8.0)
+        .unwrap();
+    graph
+        .connect("suspicious_tom", "suspicious_wu", 11.0)
+        .unwrap();
+    graph
+        .connect("suspicious_umar", "suspicious_vera", 10.5)
+        .unwrap();
+    graph
+        .connect("suspicious_umar", "suspicious_wu", 9.0)
+        .unwrap();
+    graph
+        .connect("suspicious_vera", "suspicious_wu", 12.5)
+        .unwrap();
 
     // Mule accounts: receive from suspicious, forward to external
-    graph.connect("suspicious_sarah", "mule_alpha", 7.0);
-    graph.connect("suspicious_tom", "mule_beta", 8.0);
-    graph.connect("suspicious_umar", "mule_gamma", 6.5);
-    graph.connect("suspicious_vera", "mule_delta", 7.5);
-    graph.connect("suspicious_wu", "mule_epsilon", 6.0);
+    graph
+        .connect("suspicious_sarah", "mule_alpha", 7.0)
+        .unwrap();
+    graph.connect("suspicious_tom", "mule_beta", 8.0).unwrap();
+    graph.connect("suspicious_umar", "mule_gamma", 6.5).unwrap();
+    graph.connect("suspicious_vera", "mule_delta", 7.5).unwrap();
+    graph.connect("suspicious_wu", "mule_epsilon", 6.0).unwrap();
 
     // Mules -> external gateway (cashing out)
-    graph.connect("mule_alpha", "external_gateway", 7.0);
-    graph.connect("mule_beta", "external_gateway", 8.0);
-    graph.connect("mule_gamma", "external_gateway", 6.5);
-    graph.connect("mule_delta", "external_gateway", 7.5);
-    graph.connect("mule_epsilon", "external_gateway", 6.0);
+    graph
+        .connect("mule_alpha", "external_gateway", 7.0)
+        .unwrap();
+    graph.connect("mule_beta", "external_gateway", 8.0).unwrap();
+    graph
+        .connect("mule_gamma", "external_gateway", 6.5)
+        .unwrap();
+    graph
+        .connect("mule_delta", "external_gateway", 7.5)
+        .unwrap();
+    graph
+        .connect("mule_epsilon", "external_gateway", 6.0)
+        .unwrap();
 
     // Thin bridge from normal world to suspicious world
-    graph.connect("jack_normal", "suspicious_sarah", 0.1); // one flagged interaction
+    graph
+        .connect("jack_normal", "suspicious_sarah", 0.1)
+        .unwrap(); // one flagged interaction
 
     // ── 1. Basic Spectral Health ────────────────────────────────────
 
@@ -423,16 +455,24 @@ fn main() {
             })
             .collect();
         let mut sg = CathedralProbe::new(names);
-        sg.connect("suspicious_sarah", "suspicious_tom", 12.0);
-        sg.connect("suspicious_sarah", "suspicious_umar", 11.5);
-        sg.connect("suspicious_sarah", "suspicious_vera", 10.0);
-        sg.connect("suspicious_sarah", "suspicious_wu", 13.0);
-        sg.connect("suspicious_tom", "suspicious_umar", 9.5);
-        sg.connect("suspicious_tom", "suspicious_vera", 8.0);
-        sg.connect("suspicious_tom", "suspicious_wu", 11.0);
-        sg.connect("suspicious_umar", "suspicious_vera", 10.5);
-        sg.connect("suspicious_umar", "suspicious_wu", 9.0);
-        sg.connect("suspicious_vera", "suspicious_wu", 12.5);
+        sg.connect("suspicious_sarah", "suspicious_tom", 12.0)
+            .unwrap();
+        sg.connect("suspicious_sarah", "suspicious_umar", 11.5)
+            .unwrap();
+        sg.connect("suspicious_sarah", "suspicious_vera", 10.0)
+            .unwrap();
+        sg.connect("suspicious_sarah", "suspicious_wu", 13.0)
+            .unwrap();
+        sg.connect("suspicious_tom", "suspicious_umar", 9.5)
+            .unwrap();
+        sg.connect("suspicious_tom", "suspicious_vera", 8.0)
+            .unwrap();
+        sg.connect("suspicious_tom", "suspicious_wu", 11.0).unwrap();
+        sg.connect("suspicious_umar", "suspicious_vera", 10.5)
+            .unwrap();
+        sg.connect("suspicious_umar", "suspicious_wu", 9.0).unwrap();
+        sg.connect("suspicious_vera", "suspicious_wu", 12.5)
+            .unwrap();
         sg.fiedler_value()
     };
     let suspicious_fiedler = {
@@ -549,7 +589,7 @@ fn main() {
                 20 => "external_gateway",
                 _ => unreachable!(),
             };
-            sg.connect(a, b, w);
+            sg.connect(a, b, w).unwrap();
         }
         sg
     };
