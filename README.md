@@ -109,6 +109,15 @@ The spectral methods used here are well-established in the literature:
 | 0.3.0 | see crates.io | Correct sparse Fiedler value, Cheeger upper bound, resistance and clustering. `connect` returns a `Result`. |
 | 0.2.0 | see crates.io | Previous release. |
 
+## Limitations
+
+This is a 0.x research-grade crate: the API may change between minor versions, and it has not been independently audited. Where results are numerical, they are computed in floating point with tolerances, so validate against your own references before relying on them in production.
+
+## Links
+
+- API docs: https://docs.rs/cathedral-probe
+- crates.io: https://crates.io/crates/cathedral-probe
+
 ## License
 
 MIT
