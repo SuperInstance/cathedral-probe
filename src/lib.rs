@@ -38,7 +38,7 @@
 //! ```
 //!
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 
